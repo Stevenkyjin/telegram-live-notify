@@ -5,11 +5,11 @@ YouTube Live Notification Bot
 """
 
 import os
-import time
+import asyncio
 import logging
-from datetime import datetime
-from typing import Optional, Set, Dict, Any
-from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Optional, Set
+from dataclasses import dataclass
 
 import requests
 from telegram import Bot
@@ -22,25 +22,26 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_CHAT_ID")
 YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "YOUR_YOUTUBE_API_KEY")
 
-# 모니터링할 유튜브 채널 ID 목록 (채널 ID 또는 @username)
+# 쉼표로 구분한 YouTube 채널 ID 목록. 소스를 고치지 않고 설정한다.
 YOUTUBE_CHANNEL_IDS = [
-    "UCxxxxxxxxxxxxxxxxxxx",  # 예시: 채널 ID
-    # 추가 채널들은 여기에 추가
+    channel.strip()
+    for channel in os.getenv("YOUTUBE_CHANNEL_IDS", "").split(",")
+    if channel.strip()
 ]
+KST = timezone(timedelta(hours=9))
 
 # 확인 주기 (초) - YouTube API 쿼터 제한 고려 (기본: 300 초 = 5 분)
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "300"))
 
-# 로깅 설정
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler("youtube_live_bot.log", encoding="utf-8")
-    ]
-)
 logger = logging.getLogger(__name__)
+
+
+def configure_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        handlers=[logging.StreamHandler(), logging.FileHandler("youtube_live_bot.log", encoding="utf-8")],
+    )
 
 
 @dataclass
@@ -53,7 +54,6 @@ class LiveStream:
     live_url: str
     started_at: Optional[str] = None
     viewer_count: Optional[int] = None
-    notified: bool = False
 
 
 class YouTubeLiveMonitor:
@@ -64,7 +64,6 @@ class YouTubeLiveMonitor:
         self.channel_ids = channel_ids
         self.base_url = "https://www.googleapis.com/youtube/v3"
         self.notified_streams: Set[str] = set()
-        self.all_streams: Dict[str, LiveStream] = {}
 
     def get_live_streams(self) -> list[LiveStream]:
         """현재 라이브 중인 스트림 목록 조회"""
@@ -116,10 +115,10 @@ class YouTubeLiveMonitor:
         try:
             video_url = f"{self.base_url}/videos"
             params = {
-                "part": "liveStreamingDetails,statistics",
+                "part": "liveStreamingDetails",
                 "id": stream.video_id,
                 "key": self.api_key,
-                "fields": "items(liveStreamingDetails/actualStartTime,statistics/viewerCount)"
+                "fields": "items(liveStreamingDetails/actualStartTime,liveStreamingDetails/concurrentViewers)"
             }
 
             response = requests.get(video_url, params=params, timeout=10)
@@ -129,10 +128,10 @@ class YouTubeLiveMonitor:
             if data.get("items"):
                 item = data["items"][0]
                 live_details = item.get("liveStreamingDetails", {})
-                stats = item.get("statistics", {})
 
                 stream.started_at = live_details.get("actualStartTime")
-                stream.viewer_count = int(stats.get("viewerCount", 0))
+                viewers = live_details.get("concurrentViewers")
+                stream.viewer_count = int(viewers) if viewers is not None else None
 
         except Exception as e:
             logger.warning(f"상세 정보 조회 실패 ({stream.video_id}): {e}")
@@ -146,15 +145,11 @@ class YouTubeLiveMonitor:
             if stream.video_id not in self.notified_streams:
                 # 이전에 알림을 보낸 적 없는 새 스트림
                 new_streams.append(stream)
-                self.notified_streams.add(stream.video_id)
                 logger.info(f"새 라이브 감지: {stream.title} ({stream.video_id})")
             else:
                 logger.debug(f"이미 알림된 스트림: {stream.title}")
 
-        # 종료된 스트림은 추적에서 제거 (선택적)
-        current_ids = {s.video_id for s in current_streams}
-        self.notified_streams = self.notified_streams.intersection(current_ids)
-
+        # 성공한 전송 ID는 유지한다. 일시적인 조회 실패를 방송 종료로 오인하지 않는다.
         return new_streams
 
 
@@ -166,12 +161,12 @@ class TelegramNotifier:
         self.chat_id = chat_id
         self.bot = Bot(token=bot_token)
 
-    def send_live_notification(self, stream: LiveStream) -> bool:
+    async def send_live_notification(self, stream: LiveStream) -> bool:
         """라이브 시작 알림 전송"""
         message = self._format_message(stream)
 
         try:
-            self.bot.send_message(
+            await self.bot.send_message(
                 chat_id=self.chat_id,
                 text=message,
                 parse_mode="HTML",
@@ -197,7 +192,7 @@ class TelegramNotifier:
         if stream.started_at:
             try:
                 started_dt = datetime.fromisoformat(stream.started_at.replace("Z", "+00:00"))
-                kst_dt = started_dt.astimezone()
+                kst_dt = started_dt.astimezone(KST)
                 time_text = f"🕐 시작: {kst_dt.strftime('%Y-%m-%d %H:%M:%S')} KST\n"
             except Exception:
                 pass
@@ -231,56 +226,31 @@ class LiveNotificationBot:
         self.notifier = TelegramNotifier(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
         self.running = False
 
-    def run(self) -> None:
-        """봇 실행 (무한 루프)"""
+    async def run_once(self) -> None:
+        # requests 기반 조회는 별도 스레드에서 실행해 Telegram 이벤트 루프를 막지 않는다.
+        new_streams = await asyncio.to_thread(self.monitor.check_new_streams)
+        for stream in new_streams:
+            if await self.notifier.send_live_notification(stream):
+                self.monitor.notified_streams.add(stream.video_id)
+
+    async def run(self) -> None:
         logger.info("YouTube Live Notification Bot 시작")
-        logger.info(f"모니터링 채널: {len(YOUTUBE_CHANNEL_IDS)}개")
-        logger.info(f"확인 주기: {CHECK_INTERVAL}초")
-
+        logger.info("모니터링 채널: %d개", len(YOUTUBE_CHANNEL_IDS))
+        logger.info("확인 주기: %d초", CHECK_INTERVAL)
         self.running = True
-
         try:
-            while self.running:
-                new_streams = self.monitor.check_new_streams()
-
-                for stream in new_streams:
-                    success = self.notifier.send_live_notification(stream)
-                    if success:
-                        stream.notified = True
-
-                time.sleep(CHECK_INTERVAL)
-
-        except KeyboardInterrupt:
-            logger.info("사용자 요청으로 종료")
-        except Exception as e:
-            logger.error(f"봇 실행 중 치명적 오류: {e}")
-            raise
+            async with self.notifier.bot:
+                while self.running:
+                    await self.run_once()
+                    await asyncio.sleep(CHECK_INTERVAL)
         finally:
             self.running = False
             logger.info("Bot 종료")
 
-    def test_notification(self) -> None:
-        """테스트 알림 전송"""
-        test_stream = LiveStream(
-            video_id="TEST_VIDEO_ID",
-            title="🧪 테스트 알림 - YouTube Live Bot",
-            channel_title="Test Channel",
-            thumbnail_url="",
-            live_url="https://www.youtube.com/",
-            viewer_count=0
-        )
-
-        logger.info("테스트 알림 전송...")
-        success = self.notifier.send_live_notification(test_stream)
-
-        if success:
-            logger.info("✅ 테스트 알림 전송 성공!")
-        else:
-            logger.error("❌ 테스트 알림 전송 실패")
-
 
 def main():
     """메인 함수"""
+    configure_logging()
     # 설정 검증
     if TELEGRAM_BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
         logger.error("TELEGRAM_BOT_TOKEN 이 설정되지 않았습니다.")
@@ -297,18 +267,20 @@ def main():
         logger.error("환경 변수를 설정하거나 코드에서 직접 입력하세요.")
         return
 
-    if not YOUTUBE_CHANNEL_IDS or YOUTUBE_CHANNEL_IDS[0] == "UCxxxxxxxxxxxxxxxxxxx":
-        logger.error("YOUTUBE_CHANNEL_IDS 에 유효한 채널 ID 를 입력하세요.")
+    if not YOUTUBE_CHANNEL_IDS or any(not channel.startswith("UC") or channel == "UCxxxxxxxxxxxxxxxxxxx" for channel in YOUTUBE_CHANNEL_IDS):
+        logger.error("YOUTUBE_CHANNEL_IDS 환경 변수에 쉼표로 구분한 채널 ID를 입력하세요.")
         return
 
     # 봇 인스턴스 생성 및 실행
     bot = LiveNotificationBot()
 
-    # 테스트 모드 (선택적)
-    # bot.test_notification()
-
-    # 실제 실행
-    bot.run()
+    if CHECK_INTERVAL <= 0:
+        logger.error("CHECK_INTERVAL은 양수여야 합니다.")
+        return
+    try:
+        asyncio.run(bot.run())
+    except KeyboardInterrupt:
+        logger.info("사용자 요청으로 종료")
 
 
 if __name__ == "__main__":

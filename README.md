@@ -56,38 +56,19 @@ cd telegram-live-notify
 pip install -r requirements.txt
 ```
 
-### 3. 설정 (두 가지 방법)
+### 3. 환경 변수 설정
 
-#### 방법 A: 환경 변수 사용 (권장)
+`.env.example`의 이름을 참고해 실행 환경에 값을 설정합니다. 이 프로그램은 `.env` 파일을 자동으로 읽지 않습니다. 비밀값을 소스에 입력하지 마세요.
 
 ```bash
-# Linux/macOS
 export TELEGRAM_BOT_TOKEN="YOUR_TELEGRAM_BOT_TOKEN"
 export TELEGRAM_CHAT_ID="YOUR_CHAT_ID"
 export YOUTUBE_API_KEY="YOUR_YOUTUBE_API_KEY"
+export YOUTUBE_CHANNEL_IDS="UC실제채널ID,UC다른채널ID"
 export CHECK_INTERVAL="300"
-
-# Windows (PowerShell)
-$env:TELEGRAM_BOT_TOKEN="YOUR_TELEGRAM_BOT_TOKEN"
-$env:TELEGRAM_CHAT_ID="YOUR_CHAT_ID"
-$env:YOUTUBE_API_KEY="YOUR_YOUTUBE_API_KEY"
-$env:CHECK_INTERVAL="300"
 ```
 
-#### 방법 B: 코드 직접 수정
-
-`telegram_bot.py` 파일의 상단 설정 부분 수정:
-
-```python
-TELEGRAM_BOT_TOKEN = "1234567890:ABCdefGHIjklMNOpqrsTUVwxyz"
-TELEGRAM_CHAT_ID = "123456789"
-YOUTUBE_API_KEY = "AIzaSyXXXXXXXXXXXXXXXXXXXXXXXXXX"
-
-YOUTUBE_CHANNEL_IDS = [
-    "UCxxxxxxxxxxxxxxxxxxx",  # 모니터링할 채널 ID
-    "UCyyyyyyyyyyyyyyyyyyy",  # 추가 채널
-]
-```
+PowerShell에서는 같은 이름을 `$env:변수명="값"`으로 설정합니다. 채널 ID 목록은 쉼표로 구분합니다.
 
 ### 4. 봇 실행
 
@@ -127,13 +108,7 @@ YouTube Data API 는 일일 쿼터 제한이 있습니다 (기본 10,000 단위)
 
 ### 다중 채널 모니터링
 
-```python
-YOUTUBE_CHANNEL_IDS = [
-    "UCxxxxxxxxxxxxxxxxxxx",  # 채널 1
-    "UCyyyyyyyyyyyyyyyyyyy",  # 채널 2
-    "UCzzzzzzzzzzzzzzzzzz",   # 채널 3
-]
-```
+`YOUTUBE_CHANNEL_IDS` 환경 변수에 채널 ID를 쉼표로 구분해 설정합니다. 코드 수정은 필요하지 않습니다.
 
 ### 로깅 레벨 변경
 
@@ -173,13 +148,14 @@ docker run -d \
   youtube-live-bot
 ```
 
-## 🧪 테스트 모드
+## 🧪 회귀 테스트
 
-코드 하단의 주석을 해제하면 테스트 알림을 보낼 수 있습니다:
-
-```python
-# bot.test_notification()  # 이 줄의 주석 해제
+```bash
+python -m unittest discover -s tests -v
 ```
+
+실제 Telegram/YouTube 호출 없이 비동기 전송 완료, 실패 후 재시도, 중복 알림 방지 및 KST 표시를 검증합니다.
+전송은 비동기 `Bot` 세션에서 실행하고 실제 성공 후에만 방송 ID를 완료 처리합니다. 프로세스를 재시작하면 전송 이력은 초기화됩니다.
 
 ## 📝 알림 메시지 예시
 
